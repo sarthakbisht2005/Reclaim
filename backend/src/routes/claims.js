@@ -244,6 +244,7 @@ router.post('/', authenticateToken, upload.array('proof_images', 3), validateCla
       SELECT id, title, type, status, reported_by 
       FROM items 
       WHERE id = $1 AND status IN ('reported', 'matched')
+      FOR UPDATE
     `, [item_id]);
 
     if (itemCheck.rows.length === 0) {
@@ -395,6 +396,7 @@ router.patch('/:id/review', authenticateToken, requireRole(['admin']), validateI
       FROM claims c
       LEFT JOIN items i ON c.item_id = i.id
       WHERE c.id = $1 AND c.status = 'pending'
+      FOR UPDATE OF c
     `, [id]);
 
     if (claimResult.rows.length === 0) {
@@ -420,13 +422,21 @@ router.patch('/:id/review', authenticateToken, requireRole(['admin']), validateI
 
     // If approved, update item status
     if (status === 'approved') {
-      await client.query(`
+      const itemUpdate = await client.query(`
         UPDATE items SET
           status = 'claimed',
           claimed_by = $1,
           claimed_at = CURRENT_TIMESTAMP
-        WHERE id = $2
+        WHERE id = $2 AND status IN ('reported', 'matched')
+        RETURNING id
       `, [claim.claimer_id, claim.item_id]);
+      if (itemUpdate.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'This item is no longer available for claiming'
+        });
+      }
     }
 
     // Create notifications
@@ -522,9 +532,13 @@ router.patch('/:id/withdraw', authenticateToken, validateId, async (req, res) =>
       UPDATE claims SET
         status = 'withdrawn',
         reviewed_at = CURRENT_TIMESTAMP
-      WHERE id = $1
+      WHERE id = $1 AND claimer_id = $2 AND status = 'pending'
       RETURNING *
-    `, [id]);
+    `, [id, req.user.id]);
+
+    if (result.rows.length === 0) {
+      return res.status(409).json({ success: false, message: 'Claim is no longer pending' });
+    }
 
     // Log the withdrawal
     await pool.query(`

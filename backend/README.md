@@ -59,10 +59,11 @@ A backend API for campus lost-and-found reporting, protected claim review, match
 
 5. **Apply an approved integration migration**
 
-   Do not run the legacy `npm run migrate` command: it is intentionally
-   disabled to protect an existing database. Review the inspected columns,
-   foreign keys, triggers, and RLS policies first, then apply only a dedicated,
-   idempotent migration from `supabase/migrations/`.
+   Do not run `npm run migrate` against an existing production database
+   without reviewing every pending file: the runner executes SQL files from
+   `supabase/migrations/`, including older bootstrap scripts. Review the
+   inspected columns, foreign keys, triggers, and RLS policies first, then
+   apply only a dedicated, approved migration.
 
 6. **Start the server**
    ```bash
@@ -101,6 +102,10 @@ API_RATE_LIMIT_MAX=100
 # Frontend URL
 FRONTEND_URL=http://localhost:5173
 ```
+
+In production, `FRONTEND_URL` must explicitly list the allowed browser origins.
+Separate multiple origins with commas; arbitrary Vercel preview origins are not
+automatically trusted. Coordinate updates with the deployment configuration.
 
 ## API Endpoints
 

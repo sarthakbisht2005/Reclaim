@@ -8,7 +8,7 @@ const cookieOptions = () => {
 
   return {
     httpOnly: true,
-    secure: process.env.COOKIE_SECURE === 'true' || (isProduction && sameSite === 'none'),
+    secure: isProduction || process.env.COOKIE_SECURE === 'true',
     sameSite,
     path: '/api',
     maxAge: 1000 * 60 * 60 * 24 * 7,

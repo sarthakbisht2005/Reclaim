@@ -1,6 +1,7 @@
 const nodemailer = require('nodemailer');
 const pool = require('../config/database');
 const env = require('../config/env');
+const { getPrimaryFrontendUrl } = require('../utils/frontendUrl');
 
 let transporter = null;
 
@@ -40,9 +41,8 @@ const sendEmailNotification = async ({ to, subject, html, text }) => {
       return false;
     }
   } else {
-    // In development or when SMTP not configured, log email notification safely
-    console.log(`[NotificationService:MockEmail] To: ${to} | Subject: ${subject} | Content: ${text}`);
-    return true;
+    console.warn('[NotificationService] Email delivery unavailable: SMTP is not configured');
+    return false;
   }
 };
 
@@ -156,9 +156,8 @@ const notificationService = {
   },
 
   async sendVerificationEmail({ email, name, token, frontendUrl }) {
-    const baseUrl = (frontendUrl || 'http://localhost:5173').replace(/\/$/, '');
+    const baseUrl = getPrimaryFrontendUrl(frontendUrl);
     const verificationUrl = `${baseUrl}?verify_token=${token}&email=${encodeURIComponent(email)}`;
-    console.log(`[NotificationService:EmailVerification] Verification link for ${email}: ${verificationUrl}`);
 
     const html = `
       <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 580px; margin: 0 auto; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);">
@@ -200,9 +199,8 @@ const notificationService = {
   },
 
   async sendPasswordResetEmail({ email, name, token, frontendUrl }) {
-    const baseUrl = (frontendUrl || 'http://localhost:5173').replace(/\/$/, '');
+    const baseUrl = getPrimaryFrontendUrl(frontendUrl);
     const resetUrl = `${baseUrl}?reset_token=${token}&email=${encodeURIComponent(email)}`;
-    console.log(`[NotificationService:PasswordReset] Password reset link for ${email}: ${resetUrl}`);
 
     const html = `
       <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 580px; margin: 0 auto; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);">

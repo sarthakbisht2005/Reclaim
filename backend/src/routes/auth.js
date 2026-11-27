@@ -15,6 +15,7 @@ const { authenticateToken } = require('../middleware/auth');
 const { clearSessionCookie, createAccessToken, setSessionCookie } = require('../utils/session');
 const notificationService = require('../services/notificationService');
 const env = require('../config/env');
+const { getPrimaryFrontendUrl } = require('../utils/frontendUrl');
 
 const router = express.Router();
 
@@ -147,12 +148,20 @@ router.post('/register', authLimiter, validateRegister, async (req, res) => {
     await client.query('COMMIT');
 
     // Dispatch email confirmation notification
-    await notificationService.sendVerificationEmail({
+    const sent = await notificationService.sendVerificationEmail({
       email: normalizedEmail,
       name: user.name,
       token: confirmationToken,
       frontendUrl: env.frontendUrl
     });
+
+    if (!sent) {
+      return res.status(503).json({
+        success: false,
+        requiresVerification: true,
+        message: 'Your account was created, but the verification email could not be sent. Please request a new confirmation link later.'
+      });
+    }
 
     res.status(201).json({
       success: true,
@@ -217,12 +226,16 @@ router.post('/resend-confirmation', authLimiter, validateResendConfirmation, asy
       [freshToken, authUser.id]
     );
 
-    await notificationService.sendVerificationEmail({
+    const sent = await notificationService.sendVerificationEmail({
       email: normalizedEmail,
       name: authUser.name,
       token: freshToken,
       frontendUrl: env.frontendUrl
     });
+
+    if (!sent) {
+      return res.status(503).json({ success: false, message: 'Unable to send the confirmation email. Please try again later.' });
+    }
 
     res.json({
       success: true,
@@ -270,7 +283,9 @@ router.post('/verify-email', authLimiter, validateVerifyEmail, async (req, res) 
     }
 
     // Validate confirmation token
-    if (!authUser.confirmation_token || authUser.confirmation_token !== token.trim()) {
+    if (!authUser.confirmation_token || authUser.confirmation_token !== token.trim() ||
+        !authUser.confirmation_sent_at || Date.now() - new Date(authUser.confirmation_sent_at).getTime() > 24 * 60 * 60 * 1000 ||
+        new Date(authUser.confirmation_sent_at).getTime() > Date.now()) {
       return res.status(400).json({
         success: false,
         message: 'Invalid or expired confirmation token. Please request a new verification email.'
@@ -280,14 +295,21 @@ router.post('/verify-email', authLimiter, validateVerifyEmail, async (req, res) 
     await client.query('BEGIN');
 
     // Mark confirmed in auth.users
-    await client.query(
+    const confirmationResult = await client.query(
       `UPDATE auth.users 
        SET email_confirmed_at = now(),
            confirmation_token = NULL,
            updated_at = now()
-       WHERE id = $1`,
-      [authUser.id]
+       WHERE id = $1 AND confirmation_token = $2 AND email_confirmed_at IS NULL
+         AND confirmation_sent_at BETWEEN now() - interval '24 hours' AND now()
+       RETURNING id`,
+      [authUser.id, token.trim()]
     );
+
+    if (!confirmationResult.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: 'Invalid or expired confirmation token. Please request a new verification email.' });
+    }
 
     // Mark verified in public.users
     await client.query(
@@ -323,9 +345,9 @@ router.post('/verify-email', authLimiter, validateVerifyEmail, async (req, res) 
 });
 
 // 4. VERIFY EMAIL (GET via browser link)
-router.get('/verify-email', async (req, res) => {
+router.get('/verify-email', authLimiter, async (req, res) => {
   const { token, email } = req.query;
-  const baseUrl = (env.frontendUrl || 'http://localhost:5173').replace(/\/$/, '');
+  const baseUrl = getPrimaryFrontendUrl(env.frontendUrl);
 
   if (!token || !email) {
     return res.redirect(`${baseUrl}?verification_error=missing_parameters`);
@@ -334,7 +356,7 @@ router.get('/verify-email', async (req, res) => {
   try {
     const normalizedEmail = String(email).toLowerCase().trim();
     const authResult = await pool.query(
-      `SELECT id, confirmation_token, email_confirmed_at, confirmed_at 
+      `SELECT id, confirmation_token, confirmation_sent_at, email_confirmed_at, confirmed_at
        FROM auth.users 
        WHERE lower(email) = lower($1)`,
       [normalizedEmail]
@@ -350,23 +372,39 @@ router.get('/verify-email', async (req, res) => {
       return res.redirect(`${baseUrl}?verified=true&already=true`);
     }
 
-    if (!authUser.confirmation_token || authUser.confirmation_token !== String(token).trim()) {
+    if (!authUser.confirmation_token || authUser.confirmation_token !== String(token).trim() ||
+        !authUser.confirmation_sent_at || Date.now() - new Date(authUser.confirmation_sent_at).getTime() > 24 * 60 * 60 * 1000 ||
+        new Date(authUser.confirmation_sent_at).getTime() > Date.now()) {
       return res.redirect(`${baseUrl}?verification_error=invalid_token`);
     }
 
-    await pool.query(
-      `UPDATE auth.users 
-       SET email_confirmed_at = now(), confirmation_token = NULL, updated_at = now()
-       WHERE id = $1`,
-      [authUser.id]
-    );
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const confirmationResult = await client.query(
+        `UPDATE auth.users
+         SET email_confirmed_at = now(), confirmation_token = NULL, updated_at = now()
+         WHERE id = $1 AND confirmation_token = $2 AND email_confirmed_at IS NULL
+           AND confirmation_sent_at BETWEEN now() - interval '24 hours' AND now()
+         RETURNING id`,
+        [authUser.id, String(token).trim()]
+      );
+      if (!confirmationResult.rows.length) {
+        await client.query('ROLLBACK');
+        return res.redirect(`${baseUrl}?verification_error=invalid_token`);
+      }
 
-    await pool.query(
-      `UPDATE public.users 
-       SET is_verified = true, updated_at = now()
-       WHERE id = $1`,
-      [authUser.id]
-    );
+      await client.query(
+        `UPDATE public.users SET is_verified = true, updated_at = now() WHERE id = $1`,
+        [authUser.id]
+      );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
 
     return res.redirect(`${baseUrl}?verified=true`);
   } catch (err) {
@@ -535,7 +573,7 @@ router.post('/forgot-password', authLimiter, validateForgotPassword, async (req,
 
     res.json({
       success: true,
-      message: 'If an account exists with that email address, a password reset link has been dispatched.'
+      message: 'If an account exists, check your email for a reset link. If it does not arrive, please try again later.'
     });
   } catch (error) {
     console.error('Forgot password error:', error);
@@ -553,52 +591,26 @@ router.post('/reset-password', authLimiter, validateResetPassword, async (req, r
     const { email, token, newPassword } = req.body;
     const normalizedEmail = email.toLowerCase().trim();
 
-    const authResult = await client.query(
-      `SELECT id, email, recovery_token, recovery_sent_at 
-       FROM auth.users 
-       WHERE lower(email) = lower($1)`,
-      [normalizedEmail]
-    );
-
-    if (authResult.rows.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid password reset request.'
-      });
-    }
-
-    const authUser = authResult.rows[0];
-
-    if (!authUser.recovery_token || authUser.recovery_token !== token.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid or expired password reset token.'
-      });
-    }
-
-    // Check expiration (1 hour)
-    if (authUser.recovery_sent_at) {
-      const elapsed = Date.now() - new Date(authUser.recovery_sent_at).getTime();
-      if (elapsed > 60 * 60 * 1000) {
-        return res.status(400).json({
-          success: false,
-          message: 'Password reset token has expired. Please request a new reset link.'
-        });
-      }
-    }
-
     const saltRounds = 12;
     const hashedPassword = await bcrypt.hash(newPassword, saltRounds);
 
     await client.query('BEGIN');
 
     // Update password in auth.users and clear recovery token
-    await client.query(
+    const authResult = await client.query(
       `UPDATE auth.users 
        SET encrypted_password = $1, recovery_token = NULL, updated_at = now()
-       WHERE id = $2`,
-      [hashedPassword, authUser.id]
+       WHERE lower(email) = lower($2) AND recovery_token = $3
+         AND recovery_sent_at BETWEEN now() - interval '1 hour' AND now()
+       RETURNING id`,
+      [hashedPassword, normalizedEmail, token.trim()]
     );
+
+    if (!authResult.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: 'Invalid or expired password reset token.' });
+    }
+    const authUser = authResult.rows[0];
 
     // Invalidate existing sessions by incrementing auth_version
     await client.query(
@@ -815,12 +827,18 @@ router.put('/change-password', authenticateToken, passwordChangeLimiter, async (
 
 // 11. LOGOUT
 router.post('/logout', authenticateToken, async (req, res) => {
+  const client = await pool.connect();
   try {
-    await pool.query(
+    await client.query('BEGIN');
+    // auth_version is shared by a user's sessions, so logout revokes all of them.
+    await client.query('UPDATE public.users SET auth_version = auth_version + 1 WHERE id = $1', [req.user.id]);
+    await client.query(
       `INSERT INTO public.audit_logs (user_id, action, table_name, record_id, ip_address)
        VALUES ($1, $2, $3, $4, $5)`,
       [req.user.id, 'LOGOUT', 'users', req.user.id, req.ip && (req.ip.includes('.') || req.ip.includes(':')) ? req.ip : '127.0.0.1']
     );
+
+    await client.query('COMMIT');
 
     clearSessionCookie(res);
 
@@ -829,11 +847,14 @@ router.post('/logout', authenticateToken, async (req, res) => {
       message: 'Logged out successfully'
     });
   } catch (error) {
+    await client.query('ROLLBACK');
     console.error('Logout error:', error);
     res.status(500).json({
       success: false,
       message: 'Logout failed'
     });
+  } finally {
+    client.release();
   }
 });
 

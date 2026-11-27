@@ -34,6 +34,10 @@ const authenticateToken = async (req, res, next) => {
 
     const user = userResult.rows[0];
 
+    if (user.banned_until && new Date(user.banned_until) > new Date()) {
+      return res.status(403).json({ success: false, message: 'This account has been suspended.' });
+    }
+
     if (!user.email_confirmed_at && !user.confirmed_at) {
       return res.status(403).json({
         success: false,
@@ -99,7 +103,9 @@ const optionalAuth = async (req, res, next) => {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
     
     const userResult = await pool.query(
-      'SELECT id, email, name, role, is_active, is_blacklisted, auth_version FROM public.users WHERE id = $1',
+      `SELECT u.id, u.email, u.name, u.role, u.is_active, u.is_blacklisted, u.auth_version,
+              a.email_confirmed_at, a.confirmed_at, a.banned_until
+       FROM public.users u JOIN auth.users a ON a.id = u.id WHERE u.id = $1`,
       [decoded.userId]
     );
 
@@ -107,6 +113,8 @@ const optionalAuth = async (req, res, next) => {
       userResult.rows.length > 0 &&
       userResult.rows[0].is_active &&
       !userResult.rows[0].is_blacklisted &&
+      (userResult.rows[0].email_confirmed_at || userResult.rows[0].confirmed_at) &&
+      (!userResult.rows[0].banned_until || new Date(userResult.rows[0].banned_until) <= new Date()) &&
       decoded.authVersion === userResult.rows[0].auth_version
     ) {
       req.user = userResult.rows[0];

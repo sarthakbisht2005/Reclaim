@@ -150,7 +150,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         if (authErr.requiresVerification) {
           setVerifyNoticeEmail(email.trim());
           setMode('verify-notice');
-          toast.info('An unconfirmed account exists with this email. Please verify your address.');
+          toast.info(authErr.message || 'An unconfirmed account exists with this email. Please verify your address.');
         } else {
           setErrors({ general: authErr.message || 'Registration failed' });
           toast.error(authErr.message || 'Registration failed');

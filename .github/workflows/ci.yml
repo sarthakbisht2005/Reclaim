@@ -17,7 +17,8 @@ jobs:
       - name: Install & Build Frontend
         run: |
           cd frontend
-          npm ci
+          npm ci --workspaces=false
+          npm run lint
           npm run build
 
   test-backend:
@@ -27,7 +28,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: Install Backend Dependencies
+      - name: Install Backend Dependencies and Run Offline Tests
         run: |
           cd backend
-          npm ci
+          npm ci --workspaces=false
+          node --test tests/test-cors.js tests/test-claim-review.js tests/test-auth-security.cjs

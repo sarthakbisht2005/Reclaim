@@ -9,7 +9,7 @@ import {
   ChevronDown,
   ChevronUp
 } from 'lucide-react';
-import { Item } from '../../types';
+import { Item, User } from '../../types';
 import { ItemCard } from './ItemCard';
 import { ItemModal } from './ItemModal';
 
@@ -19,6 +19,9 @@ interface ItemListProps {
   emptyMessage?: string;
   showFilters?: boolean;
   initialSearchTerm?: string;
+  user?: User | null;
+  onOpenAuth?: (mode?: 'login' | 'register', postAction?: string) => void;
+  onClaimSuccess?: () => void;
 }
 
 export const ItemList: React.FC<ItemListProps> = ({ 
@@ -26,7 +29,10 @@ export const ItemList: React.FC<ItemListProps> = ({
   title, 
   emptyMessage = "No items match your campus search criteria.",
   showFilters = true,
-  initialSearchTerm = ''
+  initialSearchTerm = '',
+  user = null,
+  onOpenAuth,
+  onClaimSuccess,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
@@ -408,9 +414,13 @@ export const ItemList: React.FC<ItemListProps> = ({
       {selectedItem && (
         <ItemModal
           item={selectedItem}
-          user={null}
+          user={user}
           onClose={() => setSelectedItem(null)}
-          onClaimSuccess={() => setSelectedItem(null)}
+          onOpenAuth={onOpenAuth}
+          onClaimSuccess={() => {
+            setSelectedItem(null);
+            onClaimSuccess?.();
+          }}
         />
       )}
     </div>

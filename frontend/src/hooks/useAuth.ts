@@ -11,6 +11,7 @@ export interface AuthError extends Error {
 export const useAuth = () => {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
+  const [actionLoading, setActionLoading] = useState(false);
 
   useEffect(() => {
     checkAuthStatus();
@@ -36,20 +37,17 @@ export const useAuth = () => {
   };
 
   const login = async (email: string, password: string) => {
-    setLoading(true);
+    setActionLoading(true);
     try {
       const response = await apiService.login(email, password);
       if (response.success && response.data) {
         const { user } = response.data;
         setUser(user);
-        setLoading(false);
         return user;
       } else {
-        setLoading(false);
         throw new Error(response.message || 'Login failed');
       }
     } catch (error: unknown) {
-      setLoading(false);
       const apiError = error as { 
         response?: { 
           status?: number;
@@ -69,6 +67,8 @@ export const useAuth = () => {
       err.email = apiError.response?.data?.email || email;
       err.statusCode = apiError.response?.status;
       throw err;
+    } finally {
+      setActionLoading(false);
     }
   };
 
@@ -78,14 +78,12 @@ export const useAuth = () => {
     name: string;
     phone?: string;
   }) => {
-    setLoading(true);
+    setActionLoading(true);
     try {
       const response = await apiService.register(userData);
-      setLoading(false);
       // Do not automatically set user as authenticated: respects Supabase email confirmation
       return response;
     } catch (error: unknown) {
-      setLoading(false);
       const apiError = error as { 
         response?: { 
           data?: { 
@@ -100,6 +98,8 @@ export const useAuth = () => {
       const err: AuthError = new Error(message);
       err.requiresVerification = apiError.response?.data?.requiresVerification;
       throw err;
+    } finally {
+      setActionLoading(false);
     }
   };
 
@@ -136,6 +136,7 @@ export const useAuth = () => {
   return {
     user,
     loading,
+    actionLoading,
     login,
     register,
     resendConfirmation,

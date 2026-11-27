@@ -1,6 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useAuth } from '../hooks/useAuth';
-import { useItems } from '../hooks/useItems';
+import { normalizeItem, useItems } from '../hooks/useItems';
 import { useVisitorTracker } from '../hooks/useVisitorTracker';
 import { Header } from '../components/layout/Header';
 import { Sidebar } from '../components/layout/Sidebar';
@@ -19,17 +19,23 @@ import { LandingPage } from '../features/landing/LandingPage';
 import { AuthModal, AuthMode } from '../features/auth/AuthModal';
 import { ToastProvider, useToast } from '../context/ToastContext';
 import { Item } from '../types';
+import { apiService } from '../lib/api/client';
 
 function AppContent() {
   const toast = useToast();
-  const { user, loading: authLoading, login, register, verifyEmail, logout, updateUser } = useAuth();
+  const { user, loading: authLoading, actionLoading, login, register, verifyEmail, logout, updateUser } = useAuth();
   const { items, loading: itemsLoading, addItem, fetchItems } = useItems();
   
   // Default to landing page when unauthenticated, or dashboard when already logged in
-  const [activeTab, setActiveTab] = useState<string>(() => {
-    const token = localStorage.getItem('token');
-    return token ? 'dashboard' : 'landing';
-  });
+  const [activeTab, setActiveTab] = useState<string>('landing');
+  const initialSessionHandled = useRef(false);
+
+  useEffect(() => {
+    if (!authLoading && !initialSessionHandled.current) {
+      initialSessionHandled.current = true;
+      if (user) setActiveTab('dashboard');
+    }
+  }, [authLoading, user]);
 
   // Privacy-friendly passive visitor session & activity telemetry
   useVisitorTracker({ user, currentPath: `/${activeTab}` });
@@ -45,15 +51,22 @@ function AppContent() {
   const [authModalEmail, setAuthModalEmail] = useState('');
   const [authResetToken, setAuthResetToken] = useState('');
   const [postAuthAction, setPostAuthAction] = useState<string | null>(null);
+  const authCallbackHandled = useRef(false);
 
   // Check URL parameters on mount for email confirmation and password reset callbacks
   useEffect(() => {
+    if (authCallbackHandled.current) return;
     const urlParams = new URLSearchParams(window.location.search);
     const verifyToken = urlParams.get('verify_token');
     const email = urlParams.get('email');
     const verified = urlParams.get('verified');
     const resetToken = urlParams.get('reset_token');
     const verificationError = urlParams.get('verification_error');
+
+    if ((verifyToken && email) || verified === 'true' || (resetToken && email) || verificationError) {
+      authCallbackHandled.current = true;
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
 
     if (verifyToken && email) {
       verifyEmail(verifyToken, email)
@@ -69,26 +82,20 @@ function AppContent() {
           setAuthModalEmail(email);
           setAuthModalMode('verify-notice');
           setAuthModalOpen(true);
-        })
-        .finally(() => {
-          window.history.replaceState({}, document.title, window.location.pathname);
         });
     } else if (verified === 'true') {
       toast.success('Your university email address is confirmed! Please sign in.', 'Email Confirmed');
       setAuthModalMode('login');
       setAuthModalOpen(true);
-      window.history.replaceState({}, document.title, window.location.pathname);
     } else if (resetToken && email) {
       setAuthModalEmail(email);
       setAuthResetToken(resetToken);
       setAuthModalMode('reset-password');
       setAuthModalOpen(true);
-      window.history.replaceState({}, document.title, window.location.pathname);
     } else if (verificationError) {
       toast.error('The verification link was invalid or expired. Please request a new verification email.', 'Verification Error');
       setAuthModalMode('login');
       setAuthModalOpen(true);
-      window.history.replaceState({}, document.title, window.location.pathname);
     }
   }, [toast, verifyEmail]);
 
@@ -146,7 +153,25 @@ function AppContent() {
       const validationMsg = apiError.response?.data?.errors?.[0]?.msg;
       const generalMsg = apiError.response?.data?.message;
       const message = validationMsg || generalMsg || (error instanceof Error ? error.message : 'Failed to report item. Please try again.');
-      toast.error(message);
+      throw new Error(message);
+    }
+  };
+
+  const openItemById = async (id: string | number) => {
+    const cachedItem = items.find((item) => String(item.id) === String(id));
+    if (cachedItem) {
+      setSelectedItem(cachedItem);
+      return;
+    }
+
+    try {
+      const response = await apiService.getItem(String(id));
+      if (!response.success || !response.data?.item) {
+        throw new Error(response.message || 'Failed to load item');
+      }
+      setSelectedItem(normalizeItem(response.data.item as unknown as Record<string, unknown>));
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Failed to load item');
     }
   };
 
@@ -197,7 +222,7 @@ function AppContent() {
           onRegister={async (userData) => {
             return await register(userData);
           }}
-          loading={authLoading}
+          loading={actionLoading}
           postAuthAction={postAuthAction}
           onSuccess={handleAuthSuccess}
         />
@@ -272,6 +297,8 @@ function AppContent() {
               title="Graphic Era Campus Directory"
               emptyMessage="No items match your criteria. Try adjusting your filters or search keywords."
               initialSearchTerm={searchQuery}
+              onOpenAuth={(mode, postAction) => handleOpenAuth(mode, postAction)}
+              onClaimSuccess={() => fetchItems()}
             />
           ) : (
             <div className="bg-white p-6 rounded-3xl border border-slate-200/90 shadow-xs">
@@ -292,7 +319,7 @@ function AppContent() {
           onRegister={async (userData) => {
             return await register(userData);
           }}
-          loading={authLoading}
+          loading={actionLoading}
           postAuthAction={postAuthAction}
           onSuccess={handleAuthSuccess}
         />
@@ -338,7 +365,7 @@ function AppContent() {
           onRegister={async (userData) => {
             return await register(userData);
           }}
-          loading={authLoading}
+          loading={actionLoading}
           postAuthAction={activeTab}
           onSuccess={handleAuthSuccess}
         />
@@ -377,6 +404,9 @@ function AppContent() {
             title="Campus Search Directory"
             emptyMessage="No items match your criteria. Try adjusting your filters or search keywords."
             initialSearchTerm={searchQuery}
+            user={user}
+            onOpenAuth={(mode, postAction) => handleOpenAuth(mode, postAction)}
+            onClaimSuccess={() => fetchItems()}
           />
         );
       
@@ -405,6 +435,9 @@ function AppContent() {
             items={userItems}
             title="My Reported Items"
             emptyMessage="You haven't reported any items yet. Start by reporting a lost or found item."
+            user={user}
+            onOpenAuth={(mode, postAction) => handleOpenAuth(mode, postAction)}
+            onClaimSuccess={() => fetchItems()}
           />
         );
       }
@@ -414,8 +447,7 @@ function AppContent() {
           <ClaimsList 
             user={user} 
             onViewItem={(id) => {
-              const found = items.find(i => String(i.id) === String(id));
-              if (found) setSelectedItem(found);
+              void openItemById(id);
             }} 
           />
         );
@@ -431,8 +463,7 @@ function AppContent() {
           <AdminHub 
             currentUser={user} 
             onNavigateItem={(id) => {
-              const match = items.find(i => String(i.id) === String(id));
-              if (match) setSelectedItem(match);
+              void openItemById(id);
             }} 
           />
         );
@@ -443,8 +474,7 @@ function AppContent() {
             onSelectNotification={(notif) => {
               if (notif.related_item_id || notif.relatedItemId) {
                 const id = notif.related_item_id || notif.relatedItemId;
-                const match = items.find(i => String(i.id) === String(id));
-                if (match) setSelectedItem(match);
+                if (id) void openItemById(id);
               }
             }} 
           />
@@ -527,7 +557,7 @@ function AppContent() {
         onRegister={async (userData) => {
           return await register(userData);
         }}
-        loading={authLoading}
+        loading={actionLoading}
         postAuthAction={postAuthAction}
         onSuccess={handleAuthSuccess}
       />

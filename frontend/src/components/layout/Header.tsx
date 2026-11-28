@@ -133,7 +133,7 @@ export const Header: React.FC<HeaderProps> = ({
       default:
         return (
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wider bg-emerald-500/15 text-emerald-800 border border-emerald-500/30">
-            Student
+            User
           </span>
         );
     }

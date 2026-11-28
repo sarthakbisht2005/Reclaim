@@ -10,10 +10,19 @@ process.env.FRONTEND_URL = 'https://frontend.example';
 
 const signupCalls = [];
 const resendCalls = [];
+const recoveryEmailCalls = [];
+const recoveryOtpCalls = [];
+const recoverySessionCalls = [];
+const recoveryPasswordCalls = [];
 const dbQueries = [];
 const testId = '00000000-0000-4000-8000-000000000001';
 let signupResult;
 let resendResult;
+let verifyOtpResult;
+let recoveryEmailResult;
+let recoveryOtpResult;
+let recoverySessionResult;
+let recoveryPasswordResult;
 let profileFailure = false;
 const fakeClient = {
   async query(sql, params) {
@@ -37,6 +46,17 @@ require.cache[require.resolve('../src/config/supabaseAuth')] = {
       auth: {
         signUp: async (args) => { signupCalls.push(args); return signupResult; },
         resend: async (args) => { resendCalls.push(args); return resendResult; },
+        resetPasswordForEmail: async (args) => { recoveryEmailCalls.push(args); return recoveryEmailResult; },
+        verifyOtp: async (args) => {
+          if (args.type === 'recovery') {
+            recoveryOtpCalls.push(args);
+            return recoveryOtpResult;
+          }
+          verifyOtpResult.calls.push(args);
+          return verifyOtpResult.result;
+        },
+        setSession: async (args) => { recoverySessionCalls.push(args); return recoverySessionResult; },
+        updateUser: async (args) => { recoveryPasswordCalls.push(args); return recoveryPasswordResult; },
       },
     }),
   },
@@ -139,6 +159,54 @@ test('resend uses Supabase Auth and preserves rate-limit errors', async () => {
   const failed = await post('/resend-confirmation', { email: registration.email });
   assert.equal(failed.status, 503);
   assert.equal((await failed.json()).success, false);
+});
+
+test('signup OTP is verified by Supabase and rejects expired codes without leaking details', async () => {
+  verifyOtpResult = { calls: [], result: { data: { user: { id: testId } }, error: null } };
+  const verified = await post('/verify-signup-otp', { email: registration.email, token: '123456' });
+  assert.equal(verified.status, 200);
+  assert.equal(verifyOtpResult.calls.length, 1);
+  assert.deepEqual(verifyOtpResult.calls[0], { email: registration.email, token: '123456', type: 'signup' });
+
+  verifyOtpResult = { calls: [], result: { data: null, error: { status: 400, code: 'otp_expired' } } };
+  const expired = await post('/verify-signup-otp', { email: registration.email, token: '123456' });
+  assert.equal(expired.status, 400);
+  assert.match((await expired.json()).message, /invalid or has expired/i);
+
+  const malformed = await post('/verify-signup-otp', { email: registration.email, token: 'abc' });
+  assert.equal(malformed.status, 400);
+});
+
+test('password recovery uses Supabase email delivery and resets with its recovery OTP', async () => {
+  recoveryEmailCalls.length = 0;
+  recoveryOtpCalls.length = 0;
+  recoverySessionCalls.length = 0;
+  recoveryPasswordCalls.length = 0;
+  recoveryEmailResult = { data: {}, error: null };
+  const requested = await post('/forgot-password', { email: registration.email });
+  assert.equal(requested.status, 200);
+  assert.equal(recoveryEmailCalls.length, 1);
+  assert.equal(recoveryEmailCalls[0], registration.email);
+
+  recoveryOtpResult = {
+    data: { user: { id: testId }, session: { access_token: 'recovery-access', refresh_token: 'recovery-refresh' } },
+    error: null,
+  };
+  recoverySessionResult = { data: { session: {} }, error: null };
+  recoveryPasswordResult = { data: { user: { id: testId } }, error: null };
+  const reset = await post('/reset-password', { email: registration.email, token: '654321', newPassword: 'NewPassword1234' });
+  assert.equal(reset.status, 200);
+  assert.deepEqual(recoveryOtpCalls[0], { email: registration.email, token: '654321', type: 'recovery' });
+  assert.deepEqual(recoverySessionCalls[0], { access_token: 'recovery-access', refresh_token: 'recovery-refresh' });
+  assert.deepEqual(recoveryPasswordCalls[0], { password: 'NewPassword1234' });
+
+  recoveryOtpResult = { data: null, error: { status: 400, code: 'otp_expired' } };
+  const expired = await post('/reset-password', { email: registration.email, token: '654321', newPassword: 'NewPassword1234' });
+  assert.equal(expired.status, 400);
+
+  recoveryEmailResult = { data: null, error: { status: 429, code: 'over_email_send_rate_limit' } };
+  const limited = await post('/forgot-password', { email: registration.email });
+  assert.equal(limited.status, 429);
 });
 
 test('registration reports a profile failure without claiming complete success', async () => {

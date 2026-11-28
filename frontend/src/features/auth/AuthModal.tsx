@@ -45,6 +45,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [resendCooldown, setResendCooldown] = useState(0);
   const [actionLoading, setActionLoading] = useState(false);
   const [verifyNoticeEmail, setVerifyNoticeEmail] = useState(initialEmail);
+  const [verificationCode, setVerificationCode] = useState('');
+  const [resetCode, setResetCode] = useState('');
 
   useEffect(() => {
     setMode(initialMode);
@@ -93,6 +95,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
 
     if (mode === 'reset-password') {
+      if (!resetToken && !/^\d{6}$/.test(resetCode)) {
+        newErrors.general = 'Enter the six-digit reset code from your email.';
+      }
       if (
         !password ||
         password.length < 10 ||
@@ -144,7 +149,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         });
         setVerifyNoticeEmail(email.trim());
         setMode('verify-notice');
-        toast.success('Registration successful! Please check your email for the verification link.', 'Account Created');
+        toast.success('Registration successful! Enter the verification code sent to your email.', 'Account Created');
       } catch (err: unknown) {
         const authErr = err as AuthError;
         if (authErr.requiresVerification) {
@@ -161,8 +166,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         setActionLoading(true);
         const res = await apiService.forgotPassword(email.trim());
         setActionLoading(false);
-        toast.success(res.message || 'If an account exists, a reset link was sent.', 'Reset Link Sent');
-        setMode('login');
+        setResetCode('');
+        setMode('reset-password');
+        toast.success(res.message || 'If an account exists, a reset code was sent.', 'Reset Code Sent');
       } catch (err: unknown) {
         setActionLoading(false);
         const msg = (err as Error).message || 'Failed to send reset link';
@@ -173,12 +179,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       try {
         setActionLoading(true);
         const res = await apiService.resetPassword({
-          token: resetToken,
+          token: resetToken || resetCode,
           email: email.trim(),
           newPassword: password
         });
         setActionLoading(false);
         toast.success(res.message || 'Password has been reset! Please sign in.', 'Password Reset');
+        setResetCode('');
         setMode('login');
       } catch (err: unknown) {
         setActionLoading(false);
@@ -201,12 +208,35 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         toast.info('Your email is already confirmed! Please sign in.');
         setMode('login');
       } else {
-        toast.success('A fresh verification link has been dispatched to your email.');
+        toast.success('A fresh verification code has been sent to your email.');
       }
     } catch (err: unknown) {
       setActionLoading(false);
       const msg = (err as Error).message || 'Failed to resend confirmation email';
       toast.error(msg);
+    }
+  };
+
+  const handleVerifySignupOtp = async () => {
+    if (!/^\d{6}$/.test(verificationCode) || !verifyNoticeEmail) {
+      setErrors({ general: 'Enter the six-digit code from your email.' });
+      return;
+    }
+
+    try {
+      setActionLoading(true);
+      const res = await apiService.verifySignupOtp(verifyNoticeEmail, verificationCode);
+      setActionLoading(false);
+      setVerificationCode('');
+      toast.success(res.message || 'Email verified successfully. You can now sign in.', 'Email Confirmed');
+      setMode('login');
+    } catch (err: unknown) {
+      setActionLoading(false);
+      const msg = (err as { response?: { data?: { message?: string } }; message?: string }).response?.data?.message
+        || (err as Error).message
+        || 'That verification code is invalid or expired.';
+      setErrors({ general: msg });
+      toast.error(msg, 'Verification Failed');
     }
   };
 
@@ -234,7 +264,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             <div>
               <h3 className="text-xl font-black text-slate-900 tracking-tight">Verify Your Email Address</h3>
               <p className="text-xs text-slate-500 mt-1.5 leading-relaxed max-w-xs mx-auto">
-                We sent a secure confirmation link to <span className="font-bold text-slate-800 break-all">{verifyNoticeEmail}</span>.
+                We sent a six-digit verification code to <span className="font-bold text-slate-800 break-all">{verifyNoticeEmail}</span>.
               </p>
             </div>
 
@@ -243,8 +273,39 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0" /> Campus Security Policy
               </p>
               <p className="text-[11px] leading-relaxed text-amber-800/90">
-                Unverified accounts are prevented from accessing campus dashboards or filing claims. Please click the verification link in your inbox.
+                Unverified accounts cannot access campus dashboards or file claims. Enter the code from your inbox to continue.
               </p>
+            </div>
+
+            <div className="space-y-2 text-left">
+              <label htmlFor="signup-verification-code" className="block text-xs font-bold text-slate-700">
+                Verification code
+              </label>
+              <input
+                id="signup-verification-code"
+                value={verificationCode}
+                onChange={(event) => {
+                  setVerificationCode(event.target.value.replace(/\D/g, '').slice(0, 6));
+                  setErrors({});
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') void handleVerifySignupOtp();
+                }}
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                placeholder="000000"
+                maxLength={6}
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-center font-mono text-xl font-bold tracking-[0.45em] text-slate-900 outline-none transition focus:border-blue-500 focus:bg-white focus:ring-4 focus:ring-blue-100"
+              />
+              {errors.general && <p className="text-xs font-medium text-rose-600">{errors.general}</p>}
+              <button
+                type="button"
+                onClick={handleVerifySignupOtp}
+                disabled={verificationCode.length !== 6 || isSubmitting}
+                className="w-full rounded-xl bg-blue-600 px-4 py-3 text-xs font-bold text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {actionLoading ? <Loader2 className="mx-auto h-4 w-4 animate-spin" /> : 'Verify Email'}
+              </button>
             </div>
 
             <div className="space-y-2.5 pt-2">
@@ -259,7 +320,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 ) : (
                   <RefreshCw className={`w-3.5 h-3.5 ${resendCooldown > 0 ? '' : 'hover:rotate-180 transition-transform'}`} />
                 )}
-                {resendCooldown > 0 ? `Resend email in ${resendCooldown}s` : 'Resend Verification Email'}
+                {resendCooldown > 0 ? `Resend code in ${resendCooldown}s` : 'Resend Verification Code'}
               </button>
 
               <button
@@ -283,7 +344,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
               <h2 className="text-xl font-extrabold text-slate-900 tracking-tight">Reset Account Password</h2>
               <p className="text-xs text-slate-500 mt-1">
-                Enter your university email to receive a secure password reset link.
+                Enter your university email to receive a secure six-digit password reset code.
               </p>
             </div>
 
@@ -316,7 +377,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 disabled={isSubmitting}
                 className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl text-white font-bold text-sm bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 shadow-md shadow-blue-500/20 disabled:opacity-50 transition-all cursor-pointer"
               >
-                {isSubmitting ? <Loader2 className="w-5 h-5 animate-spin" /> : 'Send Reset Link'}
+                {isSubmitting ? <Loader2 className="w-5 h-5 animate-spin" /> : 'Send Reset Code'}
               </button>
 
               <button
@@ -340,7 +401,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
               <h2 className="text-xl font-extrabold text-slate-900 tracking-tight">Set New Password</h2>
               <p className="text-xs text-slate-500 mt-1">
-                Enter your new account password below.
+                {resetToken ? 'Enter your new account password below.' : 'Enter the code from your email, then set a new password.'}
               </p>
             </div>
 
@@ -352,6 +413,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             )}
 
             <form onSubmit={handleSubmit} className="space-y-4">
+              {!resetToken && (
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Reset Code *</label>
+                  <input
+                    value={resetCode}
+                    onChange={(e) => {
+                      setResetCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                      if (errors.general) setErrors({ ...errors, general: undefined });
+                    }}
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    placeholder="000000"
+                    className="w-full px-3.5 py-2.5 text-center font-mono text-lg font-bold tracking-[0.35em] border border-slate-200 rounded-xl bg-slate-50/40 focus:ring-2 focus:ring-blue-500 transition-all"
+                  />
+                </div>
+              )}
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">New Password *</label>
                 <div className="relative">

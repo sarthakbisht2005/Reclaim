@@ -52,6 +52,21 @@ const validateVerifyEmail = [
   handleValidationErrors
 ];
 
+// Supabase issues a short-lived six-digit token for signup confirmation.
+// Keep this separate from the legacy token validator above: legacy links use
+// opaque tokens, whereas this endpoint must never accept arbitrary strings.
+const validateVerifySignupOtp = [
+  body('email')
+    .isEmail()
+    .normalizeEmail()
+    .withMessage('Please provide a valid email'),
+  body('token')
+    .trim()
+    .matches(/^\d{6}$/)
+    .withMessage('Enter the six-digit verification code'),
+  handleValidationErrors
+];
+
 const validateForgotPassword = [
   body('email')
     .isEmail()
@@ -67,8 +82,8 @@ const validateResetPassword = [
     .withMessage('Please provide a valid email address'),
   body('token')
     .trim()
-    .notEmpty()
-    .withMessage('Reset token is required'),
+    .matches(/^(?:\d{6}|[a-fA-F0-9]{32,128})$/)
+    .withMessage('A valid reset code or reset link token is required'),
   body('newPassword')
     .isStrongPassword({ minLength: 10, minLowercase: 1, minUppercase: 1, minNumbers: 1, minSymbols: 0 })
     .withMessage('Password must be at least 10 characters with uppercase, lowercase, and a number'),
@@ -80,6 +95,7 @@ module.exports = {
   validateLogin,
   validateResendConfirmation,
   validateVerifyEmail,
+  validateVerifySignupOtp,
   validateForgotPassword,
   validateResetPassword,
   handleValidationErrors

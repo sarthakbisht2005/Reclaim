@@ -140,6 +140,11 @@ class ApiService {
     return response.data;
   }
 
+  async verifySignupOtp(email: string, token: string): Promise<ApiResponse<unknown>> {
+    const response = await apiClient.post(api.auth.verifySignupOtp, { email, token });
+    return response.data;
+  }
+
   async verifyEmail(token: string, email: string): Promise<ApiResponse<unknown>> {
     const response = await apiClient.post(api.auth.verifyEmail, { token, email });
     return response.data;

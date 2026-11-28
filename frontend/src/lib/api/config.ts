@@ -42,6 +42,7 @@ export const api = {
     login: `${API_BASE_URL}/auth/login`,
     register: `${API_BASE_URL}/auth/register`,
     resendConfirmation: `${API_BASE_URL}/auth/resend-confirmation`,
+    verifySignupOtp: `${API_BASE_URL}/auth/verify-signup-otp`,
     verifyEmail: `${API_BASE_URL}/auth/verify-email`,
     forgotPassword: `${API_BASE_URL}/auth/forgot-password`,
     resetPassword: `${API_BASE_URL}/auth/reset-password`,

@@ -7,7 +7,7 @@ process.env.JWT_SECRET = 'test-only-session-secret-at-least-32-characters';
 process.env.NODE_ENV = 'test';
 
 let authVersion = 1;
-let resetToken = 'valid-reset-token';
+let resetToken = 'a'.repeat(64);
 let bannedUntil = null;
 let confirmationSentAt = new Date();
 let confirmationToken = 'confirmation-token';
@@ -60,7 +60,7 @@ test('reset token is consumed once, expired confirmation is rejected, and logout
     method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
   });
   try {
-    const reset = { email: 'user@example.com', token: 'valid-reset-token', newPassword: 'Password1234' };
+    const reset = { email: 'user@example.com', token: resetToken, newPassword: 'Password1234' };
     assert.equal((await post('/reset-password', reset)).status, 200);
     assert.equal((await post('/reset-password', reset)).status, 400);
 

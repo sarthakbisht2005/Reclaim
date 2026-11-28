@@ -1,5 +1,4 @@
 const express = require('express');
-const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const rateLimit = require('express-rate-limit');
 const pool = require('../config/database');
@@ -8,12 +7,12 @@ const {
   validateLogin, 
   validateResendConfirmation, 
   validateVerifyEmail,
+  validateVerifySignupOtp,
   validateForgotPassword,
   validateResetPassword
 } = require('../validators/authValidator');
 const { authenticateToken } = require('../middleware/auth');
 const { clearSessionCookie, createAccessToken, setSessionCookie } = require('../utils/session');
-const notificationService = require('../services/notificationService');
 const env = require('../config/env');
 const { getPrimaryFrontendUrl } = require('../utils/frontendUrl');
 const { createAuthClient } = require('../config/supabaseAuth');
@@ -172,7 +171,37 @@ router.post('/resend-confirmation', authLimiter, validateResendConfirmation, asy
   }
 });
 
-// 3. VERIFY EMAIL (POST JSON)
+// 3. VERIFY SIGNUP OTP - Supabase owns the confirmation token and expiry.
+router.post('/verify-signup-otp', authLimiter, validateVerifySignupOtp, async (req, res) => {
+  try {
+    const email = req.body.email.toLowerCase().trim();
+    const token = req.body.token.trim();
+    const supabase = createAuthClient();
+    const { error } = await supabase.auth.verifyOtp({ email, token, type: 'signup' });
+
+    if (error) {
+      // Do not expose whether this email has an account or how a token failed.
+      console.error('Supabase signup OTP verification failed:', error.code || error.status || 'unknown_error');
+      return res.status(400).json({
+        success: false,
+        message: 'That verification code is invalid or has expired. Request a new code and try again.'
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: 'Email verified successfully. You can now sign in.'
+    });
+  } catch (error) {
+    console.error('Signup OTP verification failed:', error.code || 'configuration_error');
+    return res.status(503).json({
+      success: false,
+      message: 'Email verification is temporarily unavailable. Please try again later.'
+    });
+  }
+});
+
+// 4. VERIFY EMAIL (legacy POST JSON links created before Supabase Auth).
 router.post('/verify-email', authLimiter, validateVerifyEmail, async (req, res) => {
   const client = await pool.connect();
   try {
@@ -466,36 +495,24 @@ router.post('/forgot-password', authLimiter, validateForgotPassword, async (req,
     const { email } = req.body;
     const normalizedEmail = email.toLowerCase().trim();
 
-    const authResult = await pool.query(
-      `SELECT a.id, a.email, u.name 
-       FROM auth.users a
-       LEFT JOIN public.users u ON u.id = a.id
-       WHERE lower(a.email) = lower($1)`,
-      [normalizedEmail]
-    );
+    // Supabase owns reset OTPs and sends the recovery email through its
+    // configured SMTP provider (Brevo). This intentionally avoids a separate
+    // Vercel/Nodemailer credential set for password recovery.
+    const supabase = createAuthClient();
+    const { error } = await supabase.auth.resetPasswordForEmail(normalizedEmail);
 
-    if (authResult.rows.length > 0) {
-      const authUser = authResult.rows[0];
-      const recoveryToken = crypto.randomBytes(32).toString('hex');
-
-      await pool.query(
-        `UPDATE auth.users 
-         SET recovery_token = $1, recovery_sent_at = now(), updated_at = now()
-         WHERE id = $2`,
-        [recoveryToken, authUser.id]
-      );
-
-      await notificationService.sendPasswordResetEmail({
-        email: normalizedEmail,
-        name: authUser.name,
-        token: recoveryToken,
-        frontendUrl: env.frontendUrl
-      });
+    if (error) {
+      console.error('Supabase password recovery request failed:', error.code || error.status || 'unknown_error');
+      if (error.status === 429) {
+        return res.status(429).json({ success: false, message: 'Please wait before requesting another reset code.' });
+      }
+      return res.status(503).json({ success: false, message: 'Password reset email is temporarily unavailable. Please try again later.' });
     }
 
     res.json({
       success: true,
-      message: 'If an account exists, check your email for a reset link. If it does not arrive, please try again later.'
+      requiresOtp: true,
+      message: 'If an account exists, check your email for a six-digit reset code.'
     });
   } catch (error) {
     console.error('Forgot password error:', error);
@@ -508,11 +525,56 @@ router.post('/forgot-password', authLimiter, validateForgotPassword, async (req,
 
 // 7. RESET PASSWORD (SUBMIT NEW PASSWORD WITH TOKEN)
 router.post('/reset-password', authLimiter, validateResetPassword, async (req, res) => {
+  const { email, token, newPassword } = req.body;
+  const normalizedEmail = email.toLowerCase().trim();
+
+  // New Supabase recovery emails provide a six-digit one-time password.
+  // Keep the legacy opaque-token path below temporarily so existing reset
+  // links remain usable until they expire.
+  if (/^\d{6}$/.test(token.trim())) {
+    try {
+      const supabase = createAuthClient();
+      const { data, error } = await supabase.auth.verifyOtp({
+        email: normalizedEmail,
+        token: token.trim(),
+        type: 'recovery',
+      });
+
+      if (error || !data?.session || !data?.user?.id) {
+        console.error('Supabase recovery OTP verification failed:', error?.code || error?.status || 'missing_session');
+        return res.status(400).json({ success: false, message: 'That reset code is invalid or has expired. Request a new code and try again.' });
+      }
+
+      // Authenticate a request-scoped client with the short-lived recovery
+      // session, then use Supabase Auth to update the password securely.
+      const recoveryClient = createAuthClient();
+      const { error: sessionError } = await recoveryClient.auth.setSession({
+        access_token: data.session.access_token,
+        refresh_token: data.session.refresh_token,
+      });
+      if (sessionError) {
+        console.error('Supabase recovery session setup failed:', sessionError.code || sessionError.status || 'unknown_error');
+        return res.status(503).json({ success: false, message: 'Password reset is temporarily unavailable. Please try again later.' });
+      }
+
+      const { error: updateError } = await recoveryClient.auth.updateUser({ password: newPassword });
+      if (updateError) {
+        console.error('Supabase password update failed:', updateError.code || updateError.status || 'unknown_error');
+        return res.status(400).json({ success: false, message: 'Unable to reset the password. Please choose a stronger password and try again.' });
+      }
+
+      // Existing REclaim session cookies carry this version, so bumping it
+      // revokes them after a password change.
+      await pool.query('UPDATE public.users SET auth_version = auth_version + 1, updated_at = now() WHERE id = $1', [data.user.id]);
+      return res.json({ success: true, message: 'Password has been reset successfully. Please sign in with your new password.' });
+    } catch (error) {
+      console.error('Supabase password recovery failed:', error.code || 'configuration_error');
+      return res.status(503).json({ success: false, message: 'Password reset is temporarily unavailable. Please try again later.' });
+    }
+  }
+
   const client = await pool.connect();
   try {
-    const { email, token, newPassword } = req.body;
-    const normalizedEmail = email.toLowerCase().trim();
-
     const saltRounds = 12;
     const hashedPassword = await bcrypt.hash(newPassword, saltRounds);
 

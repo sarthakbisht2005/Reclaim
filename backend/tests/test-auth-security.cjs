@@ -67,10 +67,6 @@ test('reset token is consumed once, expired confirmation is rejected, and logout
     confirmationSentAt = new Date(Date.now() - 25 * 60 * 60 * 1000);
     assert.equal((await post('/verify-email', { email: 'user@example.com', token: confirmationToken })).status, 400);
 
-    const registration = await post('/register', { email: 'user@example.com', name: 'User', password: 'Password1234' });
-    assert.equal(registration.status, 503);
-    assert.equal((await registration.json()).requiresVerification, true);
-
     const env = require('../src/config/env');
     const originalFrontendUrl = env.frontendUrl;
     env.frontendUrl = 'https://primary.example/, https://preview.example';

@@ -32,4 +32,4 @@ jobs:
         run: |
           cd backend
           npm ci --workspaces=false
-          node --test tests/test-cors.js tests/test-claim-review.js tests/test-auth-security.cjs
+          node --test tests/test-cors.js tests/test-claim-review.js tests/test-auth-security.cjs tests/test-supabase-signup.cjs

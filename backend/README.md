@@ -107,6 +107,18 @@ In production, `FRONTEND_URL` must explicitly list the allowed browser origins.
 Separate multiple origins with commas; arbitrary Vercel preview origins are not
 automatically trusted. Coordinate updates with the deployment configuration.
 
+New account confirmation and resending use Supabase Auth, which sends email
+through the SMTP provider configured in the Supabase project. Configure the
+Supabase URL and publishable/anon key above, enable email confirmations, and
+allow the primary frontend URL as an Auth redirect. The first `FRONTEND_URL`
+entry is used for confirmation redirects. Do not put a service-role key in
+the frontend.
+
+Password reset and other notification emails still use the backend's separate
+SMTP configuration; the Supabase email settings do not configure Nodemailer.
+Users created by the previous direct database signup may have incomplete Auth
+identity records; validate their confirmation flow before migrating records.
+
 ## API Endpoints
 
 ### Authentication

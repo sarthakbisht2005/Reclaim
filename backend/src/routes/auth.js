@@ -16,6 +16,7 @@ const { clearSessionCookie, createAccessToken, setSessionCookie } = require('../
 const notificationService = require('../services/notificationService');
 const env = require('../config/env');
 const { getPrimaryFrontendUrl } = require('../utils/frontendUrl');
+const { createAuthClient } = require('../config/supabaseAuth');
 
 const router = express.Router();
 
@@ -42,211 +43,132 @@ const passwordChangeLimiter = rateLimit({
   }
 });
 
-// 1. REGISTER - Respects Supabase email confirmation: creates unconfirmed user, dispatches verification email
+// 1. REGISTER - Supabase Auth creates the account and sends confirmation email.
 router.post('/register', authLimiter, validateRegister, async (req, res) => {
-  const client = await pool.connect();
   try {
     const { email, password, name, phone } = req.body;
     const normalizedEmail = email.toLowerCase().trim();
-
-    // Check if user already exists in auth.users
-    const existingUser = await client.query(
-      'SELECT id, email_confirmed_at, confirmed_at FROM auth.users WHERE lower(email) = lower($1)',
-      [normalizedEmail]
-    );
-
-    if (existingUser.rows.length > 0) {
-      const isConfirmed = !!(existingUser.rows[0].email_confirmed_at || existingUser.rows[0].confirmed_at);
-      return res.status(400).json({
-        success: false,
-        requiresVerification: !isConfirmed,
-        message: isConfirmed 
-          ? 'An account with this email address already exists. Please sign in.' 
-          : 'An account with this email exists but is pending email confirmation. Please check your inbox or request a new confirmation link.'
-      });
-    }
-
-    // Generate secure confirmation token
-    const confirmationToken = crypto.randomBytes(32).toString('hex');
-    const saltRounds = 12;
-    const hashedPassword = await bcrypt.hash(password, saltRounds);
-    const userId = crypto.randomUUID();
-
-    await client.query('BEGIN');
-
-    // Create user in auth.users with email_confirmed_at = NULL (respects email confirmation)
-    await client.query(
-      `INSERT INTO auth.users (
-        id,
-        instance_id,
-        email,
-        encrypted_password,
-        email_confirmed_at,
-        confirmation_token,
-        confirmation_sent_at,
-        raw_app_meta_data,
-        raw_user_meta_data,
-        created_at,
-        updated_at,
-        role,
-        aud,
-        is_super_admin
-      )
-      VALUES (
-        $1::uuid,
-        '00000000-0000-0000-0000-000000000000',
-        $2::text,
-        $3::text,
-        NULL,
-        $4::text,
-        now(),
-        '{"provider":"email","providers":["email"],"role":"user"}'::jsonb,
-        $5::jsonb,
-        now(),
-        now(),
-        'authenticated',
-        'authenticated',
-        false
-      )`,
-      [
-        userId,
-        normalizedEmail,
-        hashedPassword,
-        confirmationToken,
-        JSON.stringify({ name: name.trim(), phone: phone?.trim() || null })
-      ]
-    );
-
-    // Create profile in public.users with is_verified = false
-    const profileResult = await client.query(
-      `INSERT INTO public.users (id, email, name, role, phone, is_verified, is_active)
-       VALUES ($1::uuid, $2::text, $3::text, 'user', $4::text, false, true)
-       ON CONFLICT (id) DO UPDATE SET
-         name = excluded.name,
-         phone = excluded.phone,
-         updated_at = now()
-       RETURNING id, email, name, role, is_verified, is_active, auth_version, created_at`,
-      [userId, normalizedEmail, name.trim(), phone?.trim() || null]
-    );
-
-    const user = profileResult.rows[0];
-
-    // Log registration in audit trail
-    await client.query(
-      `INSERT INTO public.audit_logs (user_id, action, table_name, record_id, new_values, ip_address)
-       VALUES ($1::uuid, $2::text, $3::text, $4::text, $5::jsonb, $6::inet)`,
-      [
-        user.id,
-        'REGISTER_PENDING_CONFIRMATION',
-        'users',
-        user.id,
-        JSON.stringify({ email: normalizedEmail, name: user.name, role: user.role }),
-        req.ip && (req.ip.includes('.') || req.ip.includes(':')) ? req.ip : '127.0.0.1'
-      ]
-    );
-
-    await client.query('COMMIT');
-
-    // Dispatch email confirmation notification
-    const sent = await notificationService.sendVerificationEmail({
+    const redirectTo = `${getPrimaryFrontendUrl(env.frontendUrl)}/?verified=true`;
+    const supabase = createAuthClient();
+    const { data, error } = await supabase.auth.signUp({
       email: normalizedEmail,
-      name: user.name,
-      token: confirmationToken,
-      frontendUrl: env.frontendUrl
+      password,
+      options: {
+        data: { name: name.trim(), phone: phone?.trim() || null },
+        emailRedirectTo: redirectTo,
+      },
     });
 
-    if (!sent) {
+    if (error) {
+      console.error('Supabase signup failed:', error.code || error.status || 'unknown_error');
+      if (error.status === 429) {
+        return res.status(429).json({ success: false, message: 'Too many requests. Please wait before trying again.' });
+      }
+      if (['weak_password', 'validation_failed', 'email_address_invalid'].includes(error.code)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Please check your email and password and try again.'
+        });
+      }
       return res.status(503).json({
         success: false,
-        requiresVerification: true,
-        message: 'Your account was created, but the verification email could not be sent. Please request a new confirmation link later.'
+        message: 'Unable to complete registration or send the confirmation email. Please try again later.'
       });
     }
 
-    res.status(201).json({
+    // Supabase can return an obfuscated user with no identities for an existing
+    // confirmed account. Never insert an application profile for that object.
+    const user = data?.user;
+    if (!user?.id) {
+      console.error('Supabase signup returned no user.');
+      return res.status(503).json({
+        success: false,
+        message: 'Unable to complete registration. Please try again later.'
+      });
+    }
+    if (data?.session || user?.email_confirmed_at) {
+      console.error('Supabase signup returned a confirmed session; email confirmation must be enabled.');
+      return res.status(503).json({
+        success: false,
+        message: 'Email verification is not configured correctly. Please contact support.'
+      });
+    }
+
+    if (user?.id && Array.isArray(user.identities) && user.identities.length > 0) {
+      try {
+        // The database trigger normally creates this profile; this fallback is
+        // safe when it already exists and never changes an existing role.
+        await pool.query(
+          `INSERT INTO public.users (id, email, name, role, phone, is_verified, is_active)
+           VALUES ($1::uuid, $2::text, $3::text, 'user', $4::text, false, true)
+           ON CONFLICT (id) DO NOTHING`,
+          [user.id, normalizedEmail, name.trim(), phone?.trim() || null]
+        );
+      } catch (profileError) {
+        console.error('Could not initialize account profile:', profileError.code || 'database_error');
+        return res.status(503).json({
+          success: false,
+          requiresVerification: true,
+          message: 'Your account may have been created, but setup could not finish. Please contact support.'
+        });
+      }
+      // A failed audit insert must not falsely claim that signup or mail
+      // failed after Supabase has already processed the request.
+      try {
+        await pool.query(
+          `INSERT INTO public.audit_logs (user_id, action, table_name, record_id, new_values, ip_address)
+           VALUES ($1, $2, $3, $4, $5::jsonb, $6::inet)`,
+          [
+            user.id, 'REGISTER_PENDING_CONFIRMATION', 'users', user.id,
+            JSON.stringify({ email: normalizedEmail, name: name.trim(), role: 'user' }),
+            req.ip && (req.ip.includes('.') || req.ip.includes(':')) ? req.ip : '127.0.0.1',
+          ]
+        );
+      } catch (auditError) {
+        console.error('Could not record registration audit:', auditError.code || 'database_error');
+      }
+    }
+
+    // Keep the response neutral when Supabase deliberately hides whether an
+    // account already exists.
+    return res.status(201).json({
       success: true,
       requiresVerification: true,
-      message: 'Account registered successfully! A confirmation link has been sent to your university email. Please verify your address before signing in.',
-      data: {
-        email: user.email,
-        requiresVerification: true
-      }
+      message: 'If this address can be registered, check your email for a confirmation link.',
+      data: { email: normalizedEmail, requiresVerification: true },
     });
   } catch (error) {
-    await client.query('ROLLBACK');
-    console.error('Registration error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Registration failed. Please check your information and try again.'
-    });
-  } finally {
-    client.release();
+    console.error('Registration failed:', error.code || 'configuration_error');
+    return res.status(503).json({ success: false, message: 'Registration is temporarily unavailable. Please try again later.' });
   }
 });
 
-// 2. RESEND CONFIRMATION EMAIL
+// 2. RESEND CONFIRMATION EMAIL - Supabase owns tokens and email delivery.
 router.post('/resend-confirmation', authLimiter, validateResendConfirmation, async (req, res) => {
   try {
-    const { email } = req.body;
-    const normalizedEmail = email.toLowerCase().trim();
-
-    const authResult = await pool.query(
-      `SELECT a.id, a.email, a.email_confirmed_at, a.confirmed_at, u.name 
-       FROM auth.users a
-       LEFT JOIN public.users u ON u.id = a.id
-       WHERE lower(a.email) = lower($1)`,
-      [normalizedEmail]
-    );
-
-    if (authResult.rows.length === 0) {
-      // Do not reveal email absence for security
-      return res.json({
-        success: true,
-        message: 'If an account exists with this email address, a verification link has been sent.'
-      });
-    }
-
-    const authUser = authResult.rows[0];
-
-    // Check if already confirmed
-    if (authUser.email_confirmed_at || authUser.confirmed_at) {
-      return res.json({
-        success: true,
-        alreadyVerified: true,
-        message: 'Your email address is already verified. You can sign in directly.'
-      });
-    }
-
-    // Generate fresh confirmation token
-    const freshToken = crypto.randomBytes(32).toString('hex');
-    await pool.query(
-      `UPDATE auth.users 
-       SET confirmation_token = $1, confirmation_sent_at = now(), updated_at = now()
-       WHERE id = $2`,
-      [freshToken, authUser.id]
-    );
-
-    const sent = await notificationService.sendVerificationEmail({
-      email: normalizedEmail,
-      name: authUser.name,
-      token: freshToken,
-      frontendUrl: env.frontendUrl
+    const email = req.body.email.toLowerCase().trim();
+    const supabase = createAuthClient();
+    const { error } = await supabase.auth.resend({
+      type: 'signup',
+      email,
+      options: { emailRedirectTo: `${getPrimaryFrontendUrl(env.frontendUrl)}/?verified=true` },
     });
 
-    if (!sent) {
-      return res.status(503).json({ success: false, message: 'Unable to send the confirmation email. Please try again later.' });
+    if (error) {
+      console.error('Supabase confirmation resend failed:', error.code || error.status || 'unknown_error');
+      if (error.status === 429) {
+        return res.status(429).json({ success: false, message: 'Please wait before requesting another confirmation email.' });
+      }
+      return res.status(503).json({ success: false, message: 'Unable to send a confirmation email. Please try again later.' });
     }
 
-    res.json({
+    return res.json({
       success: true,
-      message: 'A fresh confirmation link has been dispatched to your email address.'
+      message: 'If this account can receive a confirmation email, check your inbox. Contact support if it does not arrive.',
     });
   } catch (error) {
-    console.error('Resend confirmation error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to resend confirmation email. Please try again in a few moments.'
-    });
+    console.error('Confirmation resend failed:', error.code || 'configuration_error');
+    return res.status(503).json({ success: false, message: 'Confirmation email is temporarily unavailable. Please try again later.' });
   }
 });
 

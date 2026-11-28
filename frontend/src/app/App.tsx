@@ -62,13 +62,22 @@ function AppContent() {
     const verified = urlParams.get('verified');
     const resetToken = urlParams.get('reset_token');
     const verificationError = urlParams.get('verification_error');
+    const authFragment = new URLSearchParams(window.location.hash.slice(1));
+    const supabaseAuthError = authFragment.has('error') || authFragment.has('error_code');
+    const supabaseSignupCallback =
+      authFragment.get('type') === 'signup' && authFragment.has('access_token');
 
-    if ((verifyToken && email) || verified === 'true' || (resetToken && email) || verificationError) {
+    if ((verifyToken && email) || verified === 'true' || (resetToken && email) ||
+        verificationError || supabaseAuthError || supabaseSignupCallback) {
       authCallbackHandled.current = true;
       window.history.replaceState({}, document.title, window.location.pathname);
     }
 
-    if (verifyToken && email) {
+    if (supabaseAuthError) {
+      toast.error('The verification link was invalid or expired. Please request a new verification email.', 'Verification Error');
+      setAuthModalMode('login');
+      setAuthModalOpen(true);
+    } else if (verifyToken && email) {
       verifyEmail(verifyToken, email)
         .then((res) => {
           toast.success(res.message || 'Email verified successfully! You may now sign in.', 'Email Confirmed');
@@ -83,7 +92,7 @@ function AppContent() {
           setAuthModalMode('verify-notice');
           setAuthModalOpen(true);
         });
-    } else if (verified === 'true') {
+    } else if (verified === 'true' || supabaseSignupCallback) {
       toast.success('Your university email address is confirmed! Please sign in.', 'Email Confirmed');
       setAuthModalMode('login');
       setAuthModalOpen(true);
